@@ -1,0 +1,6 @@
+{
+  "name": "Armor Strike 3D",
+  "description": "Single-file Three.js 3D tank combat game with 20 procedural maps, AI bots, PBR canvas textures, ballistic shells, and desktop/mobile controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
