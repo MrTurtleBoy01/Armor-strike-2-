@@ -1018,6 +1018,14 @@
 
           <div class="setting-item">
             <div class="setting-text">
+              <span class="setting-name">BSL Shaders</span>
+              <span class="setting-desc">Golden sunlight, sky fill, atmospheric fog &amp; soft bloom.</span>
+            </div>
+            <button class="toggle-btn" id="set-bsl" type="button" role="switch" aria-checked="false" aria-label="BSL Shaders"></button>
+          </div>
+
+          <div class="setting-item">
+            <div class="setting-text">
               <span class="setting-name">Ballistic Shell Drop</span>
               <span class="setting-desc">Gravity arc on fired shells over long distances.</span>
             </div>
@@ -1108,6 +1116,7 @@
         sensitivity: 1.0,
         invertY: false,
         shadows: !isSoftwareGl,
+        bslShaders: false,
         ballistic: true,
         sfx: true,
         mapId: 1,
@@ -1119,6 +1128,7 @@
           if (typeof saved.sensitivity === 'number') settings.sensitivity = THREE.MathUtils.clamp(saved.sensitivity, 0.2, 2.5);
           if (typeof saved.invertY === 'boolean') settings.invertY = saved.invertY;
           if (typeof saved.shadows === 'boolean') settings.shadows = saved.shadows;
+          if (typeof saved.bslShaders === 'boolean') settings.bslShaders = saved.bslShaders;
           if (typeof saved.ballistic === 'boolean') settings.ballistic = saved.ballistic;
           if (typeof saved.sfx === 'boolean') settings.sfx = saved.sfx;
           if (typeof saved.mapId === 'number') settings.mapId = THREE.MathUtils.clamp(Math.round(saved.mapId), 1, 20);
@@ -2105,6 +2115,336 @@
       const muzzleFlashLight = new THREE.PointLight('#ffbb44', 0, 16, 1.6);
       scene.add(muzzleFlashLight);
       let muzzleLightTimer = 0;
+
+      // ─────────────────────────────────────────────────────────────────────────
+      // 4B. BSL-INSPIRED SHADERS PIPELINE (LIVE TOGGLE + 60 FPS AUTO-QUALITY)
+      // ─────────────────────────────────────────────────────────────────────────
+      let currentGroundMat = null;
+      let currentWallMat = null;
+      let baseGroundRoughness = 0.92;
+      let baseWallEnvInt = 0.85;
+      let bslQualityStep = 0; // 0 = Full half-res bloom, 1 = Quarter-res bloom, 2 = Lighting+fog+ACES fast path
+      let bslEmaMs = 16.6;
+      let bslSlowAccum = 0;
+      let bslSkipFrames = 0;
+      let activeShadowRes = shadowRes;
+
+      // Pre-allocated colors (zero per-frame or per-toggle allocations)
+      const _bslSunCol = new THREE.Color();
+      const _bslSkyCol = new THREE.Color();
+      const _bslGndCol = new THREE.Color();
+      const _bslFogCol = new THREE.Color();
+      const _bslRimCol = new THREE.Color();
+      const _bslWarmGold = new THREE.Color('#ffd38a');
+      const _bslCoolSky = new THREE.Color('#8ec8ff');
+      const _bslCoolRim = new THREE.Color('#9cd3ff');
+      const _bslHorizonGold = new THREE.Color('#e8c99b');
+      const _bslSkyTintWarm = new THREE.Color('#fff1d4');
+      const _bslSkyTintNight = new THREE.Color('#b6cced');
+
+      const bslSupported = !isSoftwareGl;
+      const bslUseHalfFloat = bslSupported && Boolean(renderer.capabilities.isWebGL2);
+      const bslRTType = bslUseHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType;
+      const bslCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+      const bslQuadGeo = new THREE.PlaneGeometry(2, 2);
+      const bslBrightScene = new THREE.Scene();
+      const bslBlurScene = new THREE.Scene();
+      const bslCompScene = new THREE.Scene();
+
+      let bslSceneRT = null;
+      let bslBloomRT = null;
+      let bslBlurRT = null;
+
+      const bslBrightMat = new THREE.ShaderMaterial({
+        toneMapped: false,
+        depthTest: false,
+        depthWrite: false,
+        uniforms: {
+          tDiffuse: { value: null },
+          uThreshold: { value: 0.78 },
+          uSoftKnee: { value: 0.35 },
+        },
+        vertexShader: `
+          varying vec2 vUv;
+          void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }
+        `,
+        fragmentShader: `
+          uniform sampler2D tDiffuse;
+          uniform float uThreshold;
+          uniform float uSoftKnee;
+          varying vec2 vUv;
+          void main() {
+            vec3 col = texture2D(tDiffuse, vUv).rgb;
+            float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+            float knee = uThreshold * uSoftKnee + 0.0001;
+            float soft = clamp(luma - uThreshold + knee, 0.0, 2.0 * knee);
+            soft = (soft * soft) / (4.0 * knee);
+            float contrib = max(soft, luma - uThreshold) / max(luma, 0.0001);
+            gl_FragColor = vec4(col * clamp(contrib, 0.0, 1.5), 1.0);
+          }
+        `,
+      });
+
+      const bslBlurMat = new THREE.ShaderMaterial({
+        toneMapped: false,
+        depthTest: false,
+        depthWrite: false,
+        uniforms: {
+          tDiffuse: { value: null },
+          uDir: { value: new THREE.Vector2(1.0, 0.0) },
+          uInvSize: { value: new THREE.Vector2(1 / 256, 1 / 256) },
+        },
+        vertexShader: `
+          varying vec2 vUv;
+          void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }
+        `,
+        fragmentShader: `
+          uniform sampler2D tDiffuse;
+          uniform vec2 uDir;
+          uniform vec2 uInvSize;
+          varying vec2 vUv;
+          void main() {
+            vec2 stepUv = uDir * uInvSize * 1.45;
+            vec3 sum = texture2D(tDiffuse, vUv).rgb * 0.227027;
+            sum += texture2D(tDiffuse, vUv + stepUv).rgb * 0.1945946;
+            sum += texture2D(tDiffuse, vUv - stepUv).rgb * 0.1945946;
+            sum += texture2D(tDiffuse, vUv + stepUv * 2.0).rgb * 0.1216216;
+            sum += texture2D(tDiffuse, vUv - stepUv * 2.0).rgb * 0.1216216;
+            sum += texture2D(tDiffuse, vUv + stepUv * 3.0).rgb * 0.054054;
+            sum += texture2D(tDiffuse, vUv - stepUv * 3.0).rgb * 0.054054;
+            sum += texture2D(tDiffuse, vUv + stepUv * 4.0).rgb * 0.016216;
+            sum += texture2D(tDiffuse, vUv - stepUv * 4.0).rgb * 0.016216;
+            gl_FragColor = vec4(sum, 1.0);
+          }
+        `,
+      });
+
+      const bslCompMat = new THREE.ShaderMaterial({
+        toneMapped: false,
+        depthTest: false,
+        depthWrite: false,
+        uniforms: {
+          tScene: { value: null },
+          tBloom: { value: null },
+          uBloomStrength: { value: 0.42 },
+          uExposure: { value: 1.16 },
+          uSaturation: { value: 1.12 },
+        },
+        vertexShader: `
+          varying vec2 vUv;
+          void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }
+        `,
+        fragmentShader: `
+          uniform sampler2D tScene;
+          uniform sampler2D tBloom;
+          uniform float uBloomStrength;
+          uniform float uExposure;
+          uniform float uSaturation;
+          varying vec2 vUv;
+
+          vec3 acesFilm(vec3 x) {
+            const float a = 2.51;
+            const float b = 0.03;
+            const float c = 2.43;
+            const float d = 0.59;
+            const float e = 0.14;
+            return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+          }
+
+          void main() {
+            vec3 sceneCol = texture2D(tScene, vUv).rgb;
+            vec3 bloomCol = texture2D(tBloom, vUv).rgb * vec3(1.06, 0.99, 0.90);
+            vec3 col = (sceneCol + bloomCol * uBloomStrength) * uExposure;
+            col = acesFilm(col);
+            // Gentle BSL warm-highlight / cool-shadow color separation
+            float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+            col = mix(col * vec3(0.95, 0.99, 1.06), col * vec3(1.05, 1.01, 0.94), smoothstep(0.22, 0.78, luma));
+            col = mix(vec3(luma), col, uSaturation);
+            // Subtle crisp horizon vignette preserving HUD readability
+            vec2 dv = vUv - 0.5;
+            col *= 1.0 - dot(dv, dv) * 0.22;
+            col = pow(max(col, 0.0), vec3(1.0 / 2.2));
+            gl_FragColor = vec4(col, 1.0);
+          }
+        `,
+      });
+
+      bslBrightScene.add(new THREE.Mesh(bslQuadGeo, bslBrightMat));
+      bslBlurScene.add(new THREE.Mesh(bslQuadGeo, bslBlurMat));
+      bslCompScene.add(new THREE.Mesh(bslQuadGeo, bslCompMat));
+
+      function ensureBSLTargets() {
+        if (!bslSupported) return;
+        const dpr = renderer.getPixelRatio();
+        const w = Math.max(2, Math.floor(window.innerWidth * dpr));
+        const h = Math.max(2, Math.floor(window.innerHeight * dpr));
+        const bloomScale = bslQualityStep === 0 ? 0.5 : 0.25;
+        const bw = Math.max(2, Math.floor(w * bloomScale));
+        const bh = Math.max(2, Math.floor(h * bloomScale));
+
+        if (!bslSceneRT || bslSceneRT.width !== w || bslSceneRT.height !== h) {
+          if (bslSceneRT) bslSceneRT.dispose();
+          bslSceneRT = new THREE.WebGLRenderTarget(w, h, {
+            type: bslRTType,
+            minFilter: THREE.LinearFilter,
+            magFilter: THREE.LinearFilter,
+            depthBuffer: true,
+            stencilBuffer: false,
+          });
+        }
+        if (!bslBloomRT || bslBloomRT.width !== bw || bslBloomRT.height !== bh) {
+          if (bslBloomRT) bslBloomRT.dispose();
+          if (bslBlurRT) bslBlurRT.dispose();
+          const bOpts = {
+            type: bslRTType,
+            minFilter: THREE.LinearFilter,
+            magFilter: THREE.LinearFilter,
+            depthBuffer: false,
+            stencilBuffer: false,
+          };
+          bslBloomRT = new THREE.WebGLRenderTarget(bw, bh, bOpts);
+          bslBlurRT = new THREE.WebGLRenderTarget(bw, bh, bOpts);
+          bslBlurMat.uniforms.uInvSize.value.set(1 / bw, 1 / bh);
+        }
+      }
+
+      function applyShadowQuality(targetRes) {
+        const clamped = Math.min(isSoftwareGl ? 512 : 1024, Math.max(512, targetRes));
+        if (activeShadowRes === clamped) return;
+        activeShadowRes = clamped;
+        sunLight.shadow.mapSize.set(clamped, clamped);
+        if (sunLight.shadow.map) {
+          sunLight.shadow.map.dispose();
+          sunLight.shadow.map = null;
+        }
+        renderer.shadowMap.needsUpdate = true;
+      }
+
+      function applyBSLMode(resetTimer = false) {
+        const m = currentMapDef;
+        if (!m) return;
+        const on = Boolean(settings.bslShaders);
+        const isNight = m.id === 9 || m.id === 5;
+        if (resetTimer) {
+          bslSkipFrames = 8;
+          bslSlowAccum = 0;
+        }
+
+        // Shadow softness + capped resolution guardrail
+        const desiredShadow = on && !isSoftwareGl && !isTouchDeviceEarly && bslQualityStep === 0 ? 1024 : (isTouchDeviceEarly || isSoftwareGl || bslQualityStep > 0 ? 512 : 1024);
+        applyShadowQuality(desiredShadow);
+        const targetShadowType = on ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
+        if (renderer.shadowMap.type !== targetShadowType) {
+          renderer.shadowMap.type = targetShadowType;
+          renderer.shadowMap.needsUpdate = true;
+        }
+
+        if (on) {
+          // Warm golden key sunlight lowered slightly for crisp cinematic shadows
+          _bslSunCol.set(m.sun).lerp(_bslWarmGold, isNight ? 0.25 : 0.42);
+          sunLight.color.copy(_bslSunCol);
+          sunLight.intensity = m.sunInt * (isNight ? 1.18 : 1.28);
+          sunLight.position.set(m.sunPos[0] * 1.08, Math.max(28, m.sunPos[1] * 0.78), m.sunPos[2] * 1.08);
+
+          // Cool sky-blue bounce & fill for signature BSL warm/cool contrast
+          _bslSkyCol.set(m.hemiSky).lerp(_bslCoolSky, isNight ? 0.28 : 0.48);
+          _bslGndCol.set(m.hemiGnd).multiplyScalar(isNight ? 1.0 : 0.96);
+          hemiLight.color.copy(_bslSkyCol);
+          hemiLight.groundColor.copy(_bslGndCol);
+          hemiLight.intensity = m.hemiInt + (isNight ? 0.14 : 0.16);
+
+          _bslRimCol.set(m.rim).lerp(_bslCoolRim, 0.45);
+          rimLight.color.copy(_bslRimCol);
+          rimLight.intensity = m.rimInt + 0.3;
+
+          // Subtle atmospheric horizon fog matched warmly to horizon
+          _bslFogCol.set(m.fog).lerp(_bslHorizonGold, isNight ? 0.1 : 0.26);
+          if (!scene.fog) scene.fog = new THREE.FogExp2(_bslFogCol, m.fogDens * 1.14);
+          else {
+            scene.fog.color.copy(_bslFogCol);
+            scene.fog.density = m.fogDens * 1.14;
+          }
+          scene.background.copy(_bslFogCol);
+          if (skyMesh && skyMesh.material) {
+            skyMesh.material.color.copy(isNight ? _bslSkyTintNight : _bslSkyTintWarm);
+          }
+
+          // Gentle ground & metallic reflection boost keeping tanks/cover high-contrast
+          if (currentGroundMat) {
+            const wetGround = m.ground === 'asphalt' || m.ground === 'concrete' || m.ground === 'snow' || m.ground === 'travertine';
+            currentGroundMat.roughness = THREE.MathUtils.clamp(baseGroundRoughness - (wetGround ? 0.26 : 0.1), 0.32, 0.94);
+            currentGroundMat.envMapIntensity = wetGround ? 1.55 : 1.18;
+          }
+          if (currentWallMat) {
+            currentWallMat.envMapIntensity = baseWallEnvInt * 1.28;
+          }
+          if ('environmentIntensity' in scene) scene.environmentIntensity = 1.32;
+          renderer.toneMapping = THREE.ACESFilmicToneMapping;
+          renderer.toneMappingExposure = isNight ? 1.22 : 1.14;
+          bslCompMat.uniforms.uExposure.value = isNight ? 1.24 : 1.16;
+          bslCompMat.uniforms.uBloomStrength.value = isNight ? 0.5 : 0.38;
+          if (bslSupported && bslQualityStep < 2) ensureBSLTargets();
+        } else {
+          // Restore exact base map look
+          sunLight.color.set(m.sun);
+          sunLight.intensity = m.sunInt;
+          sunLight.position.set(m.sunPos[0], m.sunPos[1], m.sunPos[2]);
+          hemiLight.color.set(m.hemiSky);
+          hemiLight.groundColor.set(m.hemiGnd);
+          hemiLight.intensity = m.hemiInt;
+          rimLight.color.set(m.rim);
+          rimLight.intensity = m.rimInt;
+          if (!scene.fog) scene.fog = new THREE.FogExp2(m.fog, m.fogDens);
+          else {
+            scene.fog.color.set(m.fog);
+            scene.fog.density = m.fogDens;
+          }
+          scene.background.set(m.fog);
+          if (skyMesh && skyMesh.material) skyMesh.material.color.set('#ffffff');
+          if (currentGroundMat) {
+            currentGroundMat.roughness = baseGroundRoughness;
+            currentGroundMat.envMapIntensity = 1.0;
+          }
+          if (currentWallMat) {
+            currentWallMat.envMapIntensity = baseWallEnvInt;
+          }
+          if ('environmentIntensity' in scene) scene.environmentIntensity = 1.0;
+          renderer.toneMapping = THREE.ACESFilmicToneMapping;
+          renderer.toneMappingExposure = 1.08;
+        }
+      }
+
+      function renderBSLFrame() {
+        if (!settings.bslShaders || !bslSupported || bslQualityStep >= 2 || !bslSceneRT || !bslBloomRT || !bslBlurRT) {
+          renderer.render(scene, camera);
+          return;
+        }
+        // Pass 1: Render scene into HDR/offscreen target
+        renderer.setRenderTarget(bslSceneRT);
+        renderer.render(scene, camera);
+
+        // Pass 2: Extract bright highlights (sun, flashes, tracers, beacons)
+        bslBrightMat.uniforms.tDiffuse.value = bslSceneRT.texture;
+        renderer.setRenderTarget(bslBloomRT);
+        renderer.render(bslBrightScene, bslCam);
+
+        // Pass 3: Fast separable Gaussian blur (H then V)
+        bslBlurMat.uniforms.tDiffuse.value = bslBloomRT.texture;
+        bslBlurMat.uniforms.uDir.value.set(1.0, 0.0);
+        renderer.setRenderTarget(bslBlurRT);
+        renderer.render(bslBlurScene, bslCam);
+
+        bslBlurMat.uniforms.tDiffuse.value = bslBlurRT.texture;
+        bslBlurMat.uniforms.uDir.value.set(0.0, 1.0);
+        renderer.setRenderTarget(bslBloomRT);
+        renderer.render(bslBlurScene, bslCam);
+
+        // Pass 4: Composite soft golden bloom + ACESFilmic tone mapping directly to screen
+        bslCompMat.uniforms.tScene.value = bslSceneRT.texture;
+        bslCompMat.uniforms.tBloom.value = bslBloomRT.texture;
+        renderer.setRenderTarget(null);
+        renderer.render(bslCompScene, bslCam);
+      }
 
       // ─────────────────────────────────────────────────────────────────────────
       // 5. PROCEDURAL CANVAS PBR TEXTURE GENERATORS
@@ -3605,14 +3945,16 @@
         // Extended Ground Plane (large basin fading seamlessly into fog)
         const gTex = makeGroundTextures(m);
         const groundGeo = new THREE.PlaneGeometry(420, 420);
+        baseGroundRoughness = m.ground === 'snow' ? 0.78 : m.ground === 'asphalt' ? 0.86 : 0.96;
         const groundMat = new THREE.MeshStandardMaterial({
           map: gTex.map,
           normalMap: gTex.normalMap,
           normalScale: new THREE.Vector2(1.05, 1.05),
           roughnessMap: gTex.roughnessMap,
-          roughness: m.ground === 'snow' ? 0.78 : m.ground === 'asphalt' ? 0.86 : 0.96,
+          roughness: baseGroundRoughness,
           metalness: 0.05,
         });
+        currentGroundMat = groundMat;
         const ground = new THREE.Mesh(groundGeo, groundMat);
         ground.rotation.x = -Math.PI / 2;
         ground.receiveShadow = true;
@@ -3641,6 +3983,7 @@
 
         // Shared cover wall materials
         const wTex = makeWallTextures(m);
+        baseWallEnvInt = m.wall === 'ice' || m.wall === 'steel' ? 1.25 : 0.85;
         const wallMat = new THREE.MeshStandardMaterial({
           map: wTex.map,
           normalMap: wTex.normalMap,
@@ -3648,8 +3991,9 @@
           roughnessMap: wTex.roughnessMap,
           roughness: m.wall === 'ice' ? 0.3 : m.wall === 'steel' ? 0.56 : 0.9,
           metalness: m.wall === 'steel' ? 0.74 : m.wall === 'container' || m.wall === 'rust' ? 0.42 : 0.08,
-          envMapIntensity: m.wall === 'ice' || m.wall === 'steel' ? 1.25 : 0.85,
+          envMapIntensity: baseWallEnvInt,
         });
+        currentWallMat = wallMat;
         const accentMat = new THREE.MeshStandardMaterial({
           color: m.accentHex,
           roughness: 0.58,
@@ -3657,6 +4001,8 @@
           envMapIntensity: 1.0,
         });
         mapDisposables.push(wTex.map, wTex.normalMap, wTex.roughnessMap, wallMat, accentMat);
+        // Immediately apply active BSL lighting / atmosphere / sheen settings for this map
+        applyBSLMode(true);
 
         // Natural perimeter cliffs / berms surrounding the outdoor combat zone
         const ridgeCount = 64;
@@ -4734,6 +5080,7 @@
         document.getElementById('set-sensitivity-val').textContent = `${settings.sensitivity.toFixed(1)}×`;
         document.getElementById('set-invert-y').setAttribute('aria-checked', String(settings.invertY));
         document.getElementById('set-shadows').setAttribute('aria-checked', String(settings.shadows));
+        document.getElementById('set-bsl').setAttribute('aria-checked', String(settings.bslShaders));
         document.getElementById('set-ballistic').setAttribute('aria-checked', String(settings.ballistic));
         document.getElementById('set-sfx').setAttribute('aria-checked', String(settings.sfx));
         dropNotch.classList.toggle('visible', settings.ballistic);
@@ -4928,6 +5275,10 @@
         renderer.shadowMap.enabled = val;
         sunLight.castShadow = val;
         renderer.shadowMap.needsUpdate = true;
+      });
+      bindToggle('set-bsl', 'bslShaders', () => {
+        bslQualityStep = 0;
+        applyBSLMode(true);
       });
       bindToggle('set-ballistic', 'ballistic');
       bindToggle('set-sfx', 'sfx', (val) => {
@@ -5620,7 +5971,29 @@
         }
 
         updateCamera(dt);
-        renderer.render(scene, camera);
+        renderBSLFrame();
+
+        // Automatic 60 FPS quality governor (steps down bloom/shadows if frame time stays slow)
+        if (settings.bslShaders && bslSupported && bslQualityStep < 2 && gameState === 'playing' && !document.hidden) {
+          if (bslSkipFrames > 0) {
+            bslSkipFrames--;
+          } else {
+            const ms = Math.min(rawDt * 1000, 120);
+            bslEmaMs = bslEmaMs * 0.9 + ms * 0.1;
+            const thresh = bslQualityStep === 0 ? 24.0 : 26.5;
+            if (bslEmaMs > thresh) {
+              bslSlowAccum += dt;
+              if (bslSlowAccum >= 1.5) {
+                bslQualityStep++;
+                bslSlowAccum = 0;
+                bslSkipFrames = 6;
+                applyBSLMode(false);
+              }
+            } else {
+              bslSlowAccum = Math.max(0, bslSlowAccum - dt * 0.5);
+            }
+          }
+        }
 
         if (isSoftwareGl) {
           afterDraw(tick);
@@ -5636,6 +6009,7 @@
         camera.updateProjectionMatrix();
         renderer.setSize(w, h);
         renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5));
+        if (settings.bslShaders && bslSupported && bslQualityStep < 2) ensureBSLTargets();
       });
 
       // Unlock Web Audio & begin menu music on first user gesture anywhere
