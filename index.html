@@ -2048,12 +2048,12 @@
 
       renderer.outputColorSpace = THREE.SRGBColorSpace;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 1.08;
+      renderer.toneMappingExposure = 1.04;
       // Cap devicePixelRatio to 1.5 for smooth 60 FPS on high-DPI mobile screens
       renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5));
       renderer.setSize(window.innerWidth, window.innerHeight);
       renderer.shadowMap.enabled = settings.shadows;
-      renderer.shadowMap.type = THREE.PCFShadowMap;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
       canvasWrap.appendChild(renderer.domElement);
 
       renderer.domElement.addEventListener('webglcontextlost', (e) => {
@@ -2069,81 +2069,269 @@
       const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.35, 780);
       camera.position.set(0, 12, -22);
 
-      // Procedural studio environment map (zero external addons)
-      function buildStudioEnvironment() {
-        const envScene = new THREE.Scene();
-        envScene.background = new THREE.Color('#303b47');
+      // Reusable equirectangular HDRI sky + PMREM environment cache (synced per map & BSL state)
+      const envPMREM = new THREE.PMREMGenerator(renderer);
+      envPMREM.compileEquirectangularShader();
+      const mapSkyEnvCache = Object.create(null);
 
-        const skyGeo = new THREE.SphereGeometry(20, 14, 10);
-        const skyMat = new THREE.MeshBasicMaterial({ color: '#9cc4e6', side: THREE.BackSide });
-        envScene.add(new THREE.Mesh(skyGeo, skyMat));
+      function buildMapSkyEquirect(mapDef, bslOn) {
+        const w = 512, h = 256;
+        const c = document.createElement('canvas');
+        c.width = w;
+        c.height = h;
+        const ctx = c.getContext('2d');
+        const isNight = mapDef.id === 9 || mapDef.id === 5;
+        const warmGold = new THREE.Color('#ffd38a');
+        const coolSky = new THREE.Color('#6fb2f2');
+        const hzWarm = new THREE.Color('#f2cfa0');
 
-        // Bright sun softbox for crisp metallic specular edge highlights
-        const keyGeo = new THREE.PlaneGeometry(12, 12);
-        const keyMat = new THREE.MeshBasicMaterial({ color: '#fff8e8', side: THREE.DoubleSide });
-        const keyPanel = new THREE.Mesh(keyGeo, keyMat);
-        keyPanel.position.set(10, 13, 8);
-        keyPanel.lookAt(0, 0, 0);
-        envScene.add(keyPanel);
+        const topCol = new THREE.Color(mapDef.skyTop);
+        const midCol = new THREE.Color(mapDef.skyMid);
+        const botCol = new THREE.Color(mapDef.skyBot);
+        const fogCol = new THREE.Color(mapDef.fog);
+        const gndCol = new THREE.Color(mapDef.hemiGnd);
+        const sunCol = new THREE.Color(mapDef.sun);
 
-        // Cool sky rim strip
-        const coolGeo = new THREE.PlaneGeometry(18, 9);
-        const coolMat = new THREE.MeshBasicMaterial({ color: '#96c8f5', side: THREE.DoubleSide });
-        const coolPanel = new THREE.Mesh(coolGeo, coolMat);
-        coolPanel.position.set(-12, 8, -8);
-        coolPanel.lookAt(0, 0, 0);
-        envScene.add(coolPanel);
+        if (bslOn && !isNight) {
+          topCol.lerp(coolSky, 0.28);
+          midCol.lerp(coolSky, 0.22);
+          botCol.lerp(hzWarm, 0.44);
+          fogCol.lerp(hzWarm, 0.26);
+          sunCol.lerp(warmGold, 0.4);
+        } else if (bslOn && isNight) {
+          topCol.multiplyScalar(0.92);
+          botCol.lerp(coolSky, 0.14);
+          sunCol.lerp(warmGold, 0.18);
+        }
 
-        // Horizon bounce ring so horizontal armor plates & gun barrels pick up sleek reflections
-        const horGeo = new THREE.CylinderGeometry(16, 16, 4.5, 24, 1, true);
-        const horMat = new THREE.MeshBasicMaterial({ color: '#d8e3ed', side: THREE.BackSide });
-        const horRing = new THREE.Mesh(horGeo, horMat);
-        horRing.position.y = 0.8;
-        envScene.add(horRing);
+        // Smooth zenith -> mid-sky -> horizon -> ground bounce HDRI gradient
+        const grad = ctx.createLinearGradient(0, 0, 0, h);
+        grad.addColorStop(0.0, '#' + topCol.getHexString());
+        grad.addColorStop(0.3, '#' + midCol.getHexString());
+        grad.addColorStop(0.48, '#' + botCol.getHexString());
+        grad.addColorStop(0.515, '#' + fogCol.getHexString());
+        grad.addColorStop(0.72, '#' + gndCol.getHexString());
+        grad.addColorStop(1.0, '#' + gndCol.clone().multiplyScalar(0.48).getHexString());
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
 
-        const floorGeo = new THREE.PlaneGeometry(36, 36);
-        const floorMat = new THREE.MeshBasicMaterial({ color: '#38342d' });
-        const floorPanel = new THREE.Mesh(floorGeo, floorMat);
-        floorPanel.rotation.x = -Math.PI / 2;
-        floorPanel.position.y = -6;
-        envScene.add(floorPanel);
+        // Soft layered clouds or crisp starfield for night maps
+        const rng = mulberry32(mapDef.id * 401 + (bslOn ? 17 : 0));
+        if (isNight) {
+          for (let i = 0; i < 190; i++) {
+            const sx = rng() * w;
+            const sy = rng() * h * 0.46;
+            const r = 0.55 + rng() * 1.35;
+            ctx.fillStyle = `rgba(235,244,255,${0.28 + rng() * 0.65})`;
+            ctx.beginPath();
+            ctx.arc(sx, sy, r, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else {
+          for (let i = 0; i < 24; i++) {
+            const cx = rng() * w;
+            const cy = h * (0.18 + rng() * 0.27);
+            const rx = 34 + rng() * 68;
+            const ry = 5 + rng() * 11;
+            const cg = ctx.createRadialGradient(cx, cy, 1, cx, cy, rx);
+            cg.addColorStop(0, bslOn ? 'rgba(255,242,216,0.28)' : 'rgba(255,253,248,0.2)');
+            cg.addColorStop(1, 'rgba(255,255,255,0)');
+            ctx.fillStyle = cg;
+            ctx.beginPath();
+            ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
 
-        const pmrem = new THREE.PMREMGenerator(renderer);
-        const envRT = pmrem.fromScene(envScene, 0.032);
-        scene.environment = envRT.texture;
-        pmrem.dispose();
-        skyGeo.dispose(); skyMat.dispose();
-        keyGeo.dispose(); keyMat.dispose();
-        coolGeo.dispose(); coolMat.dispose();
-        horGeo.dispose(); horMat.dispose();
-        floorGeo.dispose(); floorMat.dispose();
+        // Soft atmospheric horizon haze ribbon for sleek metallic armor/barrel reflections
+        const hz = ctx.createLinearGradient(0, h * 0.42, 0, h * 0.56);
+        hz.addColorStop(0, 'rgba(255,255,255,0)');
+        hz.addColorStop(0.5, isNight ? 'rgba(116,158,208,0.24)' : bslOn ? 'rgba(255,222,172,0.44)' : 'rgba(244,248,252,0.3)');
+        hz.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.fillStyle = hz;
+        ctx.fillRect(0, h * 0.42, w, h * 0.14);
+
+        // Equirectangular solar disc + broad halo aligned with the map's sun direction
+        const sunAng = Math.atan2(mapDef.sunPos[0], mapDef.sunPos[2]);
+        const sunU = (sunAng / (Math.PI * 2) + 0.5) % 1;
+        const sunElev = Math.atan2(Math.max(12, mapDef.sunPos[1]), Math.hypot(mapDef.sunPos[0], mapDef.sunPos[2]));
+        const sunV = THREE.MathUtils.clamp(0.5 - sunElev / Math.PI, 0.12, 0.42);
+        const sx = sunU * w;
+        const sy = sunV * h;
+        const haloR = bslOn ? 116 : 86;
+        const sr = Math.round(sunCol.r * 255);
+        const sg = Math.round(sunCol.g * 255);
+        const sb = Math.round(sunCol.b * 255);
+
+        const halo = ctx.createRadialGradient(sx, sy, 2, sx, sy, haloR);
+        halo.addColorStop(0.0, `rgba(255,252,240,${isNight ? 0.9 : 1.0})`);
+        halo.addColorStop(0.14, `rgba(${sr},${sg},${sb},${bslOn ? 0.8 : 0.62})`);
+        halo.addColorStop(0.45, `rgba(${sr},${sg},${sb},${bslOn ? 0.28 : 0.16})`);
+        halo.addColorStop(1.0, `rgba(${sr},${sg},${sb},0)`);
+        ctx.fillStyle = halo;
+        ctx.fillRect(0, 0, w, h);
+
+        // Subtle cool opposite sky-fill bounce lobe
+        const bx = ((sunU + 0.5) % 1) * w;
+        const by = h * 0.34;
+        const bounce = ctx.createRadialGradient(bx, by, 4, bx, by, 96);
+        bounce.addColorStop(0, isNight ? 'rgba(98,148,208,0.18)' : bslOn ? 'rgba(130,196,255,0.4)' : 'rgba(160,208,252,0.28)');
+        bounce.addColorStop(1, 'rgba(150,200,255,0)');
+        ctx.fillStyle = bounce;
+        ctx.fillRect(0, 0, w, h);
+
+        const skyTex = new THREE.CanvasTexture(c);
+        skyTex.mapping = THREE.EquirectangularReflectionMapping;
+        skyTex.colorSpace = THREE.SRGBColorSpace;
+        skyTex.needsUpdate = true;
+
+        const envRT = envPMREM.fromEquirectangular(skyTex);
+        return { skyTex, envRT };
       }
-      buildStudioEnvironment();
 
-      // Lighting Rig (Key sun + Hemisphere fill + Cool rim + single shared muzzle flash light)
-      const hemiLight = new THREE.HemisphereLight('#b7daf5', '#8c6943', 0.85);
+      function getMapSkyEnv(mapDef, bslOn) {
+        const key = `${mapDef.id}_${bslOn ? 1 : 0}`;
+        let entry = mapSkyEnvCache[key];
+        if (!entry) {
+          entry = buildMapSkyEquirect(mapDef, bslOn);
+          mapSkyEnvCache[key] = entry;
+        }
+        return entry;
+      }
+
+      const initialSkyEnv = getMapSkyEnv(MAPS[0], Boolean(settings.bslShaders));
+      scene.background = initialSkyEnv.skyTex;
+      scene.environment = initialSkyEnv.envRT.texture;
+      if ('backgroundIntensity' in scene) scene.backgroundIntensity = settings.bslShaders ? 1.12 : 0.98;
+      if ('environmentIntensity' in scene) scene.environmentIntensity = settings.bslShaders ? 1.38 : 1.08;
+
+      // ── Lightweight Planar Reflection Pipeline (BSL On only, 256/512 cap) ──
+      const PLANAR_Y = 0.032;
+      const planarRes = isTouchDeviceEarly ? 256 : 512;
+      const planarRT = new THREE.WebGLRenderTarget(planarRes, planarRes, {
+        type: (Boolean(renderer.capabilities.isWebGL2) && !isSoftwareGl) ? THREE.HalfFloatType : THREE.UnsignedByteType,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        depthBuffer: true,
+        stencilBuffer: false,
+      });
+      const planarCamera = new THREE.PerspectiveCamera();
+      const planarTexMatrix = new THREE.Matrix4();
+      const _planarBias = new THREE.Matrix4().set(
+        0.5, 0.0, 0.0, 0.5,
+        0.0, 0.5, 0.0, 0.5,
+        0.0, 0.0, 0.5, 0.5,
+        0.0, 0.0, 0.0, 1.0
+      );
+      const _refPos = new THREE.Vector3();
+      const _refDir = new THREE.Vector3();
+      const _refLook = new THREE.Vector3();
+      const planarGroup = new THREE.Group();
+      planarGroup.visible = false;
+      scene.add(planarGroup);
+      const planarGeo = new THREE.CircleGeometry(1, 24);
+      planarGeo.rotateX(-Math.PI / 2);
+      const planarMat = new THREE.ShaderMaterial({
+        transparent: true,
+        depthWrite: false,
+        toneMapped: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -3,
+        polygonOffsetUnits: -2,
+        uniforms: {
+          tReflection: { value: planarRT.texture },
+          uTextureMatrix: { value: planarTexMatrix },
+          uTint: { value: new THREE.Color('#2c3a47') },
+          uFogColor: { value: new THREE.Color('#e3c399') },
+          uFogDensity: { value: 0.004 },
+          uStrength: { value: 0.52 },
+          uTime: { value: 0 },
+          uRippleAmp: { value: 0.0045 },
+        },
+        vertexShader: `
+          uniform mat4 uTextureMatrix;
+          varying vec4 vReflUv;
+          varying vec3 vWorldPos;
+          varying vec2 vLocalXZ;
+          void main() {
+            vLocalXZ = position.xz;
+            vec4 wp = modelMatrix * vec4(position, 1.0);
+            vWorldPos = wp.xyz;
+            vReflUv = uTextureMatrix * wp;
+            gl_Position = projectionMatrix * viewMatrix * wp;
+          }
+        `,
+        fragmentShader: `
+          uniform sampler2D tReflection;
+          uniform vec3 uTint;
+          uniform vec3 uFogColor;
+          uniform float uFogDensity;
+          uniform float uStrength;
+          uniform float uTime;
+          uniform float uRippleAmp;
+          varying vec4 vReflUv;
+          varying vec3 vWorldPos;
+          varying vec2 vLocalXZ;
+          void main() {
+            float rad = length(vLocalXZ);
+            float ang = atan(vLocalXZ.y, vLocalXZ.x);
+            float edgeWarp = 0.09 * sin(ang * 3.0 + 0.8) + 0.05 * cos(ang * 5.0 - 0.5);
+            float mask = 1.0 - smoothstep(0.46, 0.96, rad + edgeWarp);
+            if (mask <= 0.004) discard;
+
+            vec2 projUv = vReflUv.xy / max(0.0001, vReflUv.w);
+            float rip1 = sin(vWorldPos.x * 1.4 + uTime * 2.1) * cos(vWorldPos.z * 1.3 - uTime * 1.6);
+            float rip2 = cos(vWorldPos.x * 2.3 - uTime * 1.4 + vWorldPos.z * 1.9);
+            projUv += vec2(rip1, rip2) * uRippleAmp;
+            projUv = clamp(projUv, 0.002, 0.998);
+
+            vec3 refl = texture2D(tReflection, projUv).rgb;
+            vec3 viewVec = cameraPosition - vWorldPos;
+            float dist = length(viewVec);
+            float ndotv = clamp(viewVec.y / max(0.001, dist), 0.0, 1.0);
+            // Schlick Fresnel blend so puddles stay subtly dark straight down & mirror sky at grazing angles
+            float fresnel = 0.14 + 0.86 * pow(1.0 - ndotv, 3.2);
+            vec3 col = mix(uTint, refl, clamp(0.32 + fresnel * 0.68, 0.0, 0.92));
+
+            // Match scene exponential fog so far puddles dissolve smoothly
+            float fogF = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist);
+            col = mix(col, uFogColor, clamp(fogF, 0.0, 1.0));
+            float alpha = mask * uStrength * (0.36 + 0.64 * fresnel) * (1.0 - fogF * 0.85);
+            gl_FragColor = vec4(col, alpha);
+          }
+        `,
+      });
+      const planarMeshes = [];
+      let currentGroundMesh = null;
+
+      // Balanced 3-Point Lighting Rig + Ambient Fill (Key sun + Hemisphere bounce + Rim + Ambient + shared muzzle flash)
+      const ambientFill = new THREE.AmbientLight('#b8c9db', 0.2);
+      scene.add(ambientFill);
+
+      const hemiLight = new THREE.HemisphereLight('#b7daf5', '#8c6943', 0.9);
       scene.add(hemiLight);
 
       const _sunOffset = new THREE.Vector3(65, 72, 42);
-      const sunLight = new THREE.DirectionalLight('#fff1d0', 2.35);
+      const sunLight = new THREE.DirectionalLight('#fff0cc', 2.25);
       sunLight.position.copy(_sunOffset);
       sunLight.castShadow = settings.shadows;
       const shadowRes = isSoftwareGl || isTouchDeviceEarly ? 512 : 1024;
       sunLight.shadow.mapSize.set(shadowRes, shadowRes);
-      sunLight.shadow.camera.near = 16;
-      sunLight.shadow.camera.far = 260;
-      const sd = 74;
+      sunLight.shadow.camera.near = 14;
+      sunLight.shadow.camera.far = 230;
+      const sd = 54;
       sunLight.shadow.camera.left = -sd;
       sunLight.shadow.camera.right = sd;
       sunLight.shadow.camera.top = sd;
       sunLight.shadow.camera.bottom = -sd;
-      sunLight.shadow.bias = -0.0008;
-      sunLight.shadow.normalBias = 0.05;
+      sunLight.shadow.radius = 2.6;
+      sunLight.shadow.bias = -0.0004;
+      sunLight.shadow.normalBias = 0.032;
       scene.add(sunLight);
       scene.add(sunLight.target);
 
-      const rimLight = new THREE.DirectionalLight('#a5c8f0', 0.45);
-      rimLight.position.set(-55, 36, -65);
+      const rimLight = new THREE.DirectionalLight('#a5c8f0', 0.5);
+      rimLight.position.set(-55, 42, -36);
       scene.add(rimLight);
 
       // Single reusable muzzle flash light (avoids 6 dynamic point lights in every PBR shader)
@@ -2365,33 +2553,47 @@
           bslSlowAccum = 0;
         }
 
-        // Shadow softness + capped resolution guardrail
+        // Soft PCF shadows + capped resolution guardrail
         const desiredShadow = on && !isSoftwareGl && !isTouchDeviceEarly && bslQualityStep === 0 ? 1024 : (isTouchDeviceEarly || isSoftwareGl || bslQualityStep > 0 ? 512 : 1024);
         applyShadowQuality(desiredShadow);
-        const targetShadowType = on ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
-        if (renderer.shadowMap.type !== targetShadowType) {
-          renderer.shadowMap.type = targetShadowType;
+        if (renderer.shadowMap.type !== THREE.PCFSoftShadowMap) {
+          renderer.shadowMap.type = THREE.PCFSoftShadowMap;
           renderer.shadowMap.needsUpdate = true;
         }
+        sunLight.shadow.radius = on ? 3.6 : 2.6;
+
+        // Swap cached per-map equirectangular HDRI sky dome & PMREM environment cleanly
+        const skyEnv = getMapSkyEnv(m, on);
+        scene.background = skyEnv.skyTex;
+        scene.environment = skyEnv.envRT.texture;
+        if ('backgroundIntensity' in scene) scene.backgroundIntensity = isNight ? 0.88 : (on ? 1.12 : 0.98);
+
+        // Toggle lightweight planar reflections strictly when BSL Shaders is On
+        const showPlanar = Boolean(on && bslSupported && bslQualityStep < 2);
+        planarGroup.visible = showPlanar;
 
         if (on) {
-          // Warm golden key sunlight lowered slightly for crisp cinematic shadows
+          // Warm golden key sunlight lowered slightly for crisp cinematic soft shadows
           _bslSunCol.set(m.sun).lerp(_bslWarmGold, isNight ? 0.25 : 0.42);
           sunLight.color.copy(_bslSunCol);
-          sunLight.intensity = m.sunInt * (isNight ? 1.18 : 1.28);
+          sunLight.intensity = m.sunInt * (isNight ? 1.16 : 1.24);
           _sunOffset.set(m.sunPos[0] * 1.08, Math.max(28, m.sunPos[1] * 0.78), m.sunPos[2] * 1.08);
           sunLight.position.copy(sunLight.target.position).add(_sunOffset);
 
-          // Cool sky-blue bounce & fill for signature BSL warm/cool contrast
+          // Cool sky-blue hemisphere bounce & subtle ambient fill for legible dark areas
           _bslSkyCol.set(m.hemiSky).lerp(_bslCoolSky, isNight ? 0.28 : 0.48);
           _bslGndCol.set(m.hemiGnd).multiplyScalar(isNight ? 1.0 : 0.96);
           hemiLight.color.copy(_bslSkyCol);
           hemiLight.groundColor.copy(_bslGndCol);
-          hemiLight.intensity = m.hemiInt + (isNight ? 0.14 : 0.16);
+          hemiLight.intensity = m.hemiInt + (isNight ? 0.14 : 0.14);
+
+          ambientFill.color.copy(_bslSkyCol);
+          ambientFill.intensity = isNight ? 0.24 : 0.18;
 
           _bslRimCol.set(m.rim).lerp(_bslCoolRim, 0.45);
           rimLight.color.copy(_bslRimCol);
-          rimLight.intensity = m.rimInt + 0.3;
+          rimLight.intensity = m.rimInt + 0.32;
+          rimLight.position.set(-_sunOffset.x * 0.85, Math.max(28, _sunOffset.y * 0.65), -_sunOffset.z * 0.85);
 
           // Subtle atmospheric horizon fog matched warmly to horizon (tuned for larger arenas)
           _bslFogCol.set(m.fog).lerp(_bslHorizonGold, isNight ? 0.1 : 0.26);
@@ -2401,62 +2603,115 @@
             scene.fog.color.copy(_bslFogCol);
             scene.fog.density = bslFogDens;
           }
-          scene.background.copy(_bslFogCol);
-          if (skyMesh && skyMesh.material) {
-            skyMesh.material.color.copy(isNight ? _bslSkyTintNight : _bslSkyTintWarm);
-          }
+          planarMat.uniforms.uFogColor.value.copy(_bslFogCol);
+          planarMat.uniforms.uFogDensity.value = bslFogDens;
+          planarMat.uniforms.uTint.value.set(
+            m.ground === 'snow' ? '#4a687d' : (m.ground === 'asphalt' || m.ground === 'concrete' || m.ground === 'travertine') ? '#263038' : '#353028'
+          );
+          planarMat.uniforms.uStrength.value = m.ground === 'snow' ? 0.58 : (m.ground === 'asphalt' || m.ground === 'concrete' || m.ground === 'travertine') ? 0.52 : 0.4;
+          planarMat.uniforms.uRippleAmp.value = m.ground === 'snow' ? 0.0018 : 0.0045;
 
-          // Gentle ground & metallic reflection boost keeping tanks/cover high-contrast
+          // Gentle ground & cover reflection boost while preserving matte dirt/stone separation
           if (currentGroundMat) {
             const wetGround = m.ground === 'asphalt' || m.ground === 'concrete' || m.ground === 'snow' || m.ground === 'travertine';
-            currentGroundMat.roughness = THREE.MathUtils.clamp(baseGroundRoughness - (wetGround ? 0.26 : 0.1), 0.32, 0.94);
-            currentGroundMat.envMapIntensity = wetGround ? 1.55 : 1.18;
+            currentGroundMat.roughness = THREE.MathUtils.clamp(baseGroundRoughness - (wetGround ? 0.24 : 0.04), 0.36, 0.96);
+            currentGroundMat.envMapIntensity = wetGround ? 1.48 : 0.92;
           }
           if (currentWallMat) {
-            currentWallMat.envMapIntensity = baseWallEnvInt * 1.28;
+            currentWallMat.envMapIntensity = baseWallEnvInt * 1.24;
           }
-          if ('environmentIntensity' in scene) scene.environmentIntensity = 1.32;
+          if ('environmentIntensity' in scene) scene.environmentIntensity = isNight ? 0.92 : 1.38;
           renderer.toneMapping = THREE.ACESFilmicToneMapping;
           renderer.toneMappingExposure = isNight ? 1.22 : 1.14;
           bslCompMat.uniforms.uExposure.value = isNight ? 1.24 : 1.16;
           bslCompMat.uniforms.uBloomStrength.value = isNight ? 0.5 : 0.38;
           if (bslSupported && bslQualityStep < 2) ensureBSLTargets();
         } else {
-          // Restore exact base map look
-          sunLight.color.set(m.sun);
-          sunLight.intensity = m.sunInt;
+          // Smooth balanced 3-point base look with soft shadows and HDRI sky reflections
+          _bslSunCol.set(m.sun).lerp(_bslWarmGold, isNight ? 0.06 : 0.14);
+          sunLight.color.copy(_bslSunCol);
+          sunLight.intensity = m.sunInt * (isNight ? 1.02 : 0.96);
           _sunOffset.set(m.sunPos[0], m.sunPos[1], m.sunPos[2]);
           sunLight.position.copy(sunLight.target.position).add(_sunOffset);
+
           hemiLight.color.set(m.hemiSky);
           hemiLight.groundColor.set(m.hemiGnd);
-          hemiLight.intensity = m.hemiInt;
+          hemiLight.intensity = m.hemiInt * 1.05;
+
+          ambientFill.color.set(m.hemiSky);
+          ambientFill.intensity = isNight ? 0.26 : 0.2;
+
           rimLight.color.set(m.rim);
-          rimLight.intensity = m.rimInt;
+          rimLight.intensity = m.rimInt * 1.1;
+          rimLight.position.set(-_sunOffset.x * 0.85, Math.max(28, _sunOffset.y * 0.65), -_sunOffset.z * 0.85);
+
           const baseFogDens = m.fogDens * 0.78;
           if (!scene.fog) scene.fog = new THREE.FogExp2(m.fog, baseFogDens);
           else {
             scene.fog.color.set(m.fog);
             scene.fog.density = baseFogDens;
           }
-          scene.background.set(m.fog);
-          if (skyMesh && skyMesh.material) skyMesh.material.color.set('#ffffff');
           if (currentGroundMat) {
             currentGroundMat.roughness = baseGroundRoughness;
-            currentGroundMat.envMapIntensity = 1.0;
+            currentGroundMat.envMapIntensity = 0.82;
           }
           if (currentWallMat) {
             currentWallMat.envMapIntensity = baseWallEnvInt;
           }
-          if ('environmentIntensity' in scene) scene.environmentIntensity = 1.0;
+          if ('environmentIntensity' in scene) scene.environmentIntensity = isNight ? 0.78 : 1.08;
           renderer.toneMapping = THREE.ACESFilmicToneMapping;
-          renderer.toneMappingExposure = 1.08;
+          renderer.toneMappingExposure = isNight ? 1.12 : 1.04;
         }
+      }
+
+      function renderPlanarReflection() {
+        if (!currentGroundMesh || camera.position.y <= PLANAR_Y + 0.25) return;
+        _refPos.copy(camera.position);
+        _refPos.y = 2.0 * PLANAR_Y - _refPos.y;
+        camera.getWorldDirection(_refDir);
+        _refLook.copy(camera.position).addScaledVector(_refDir, 40.0);
+        _refLook.y = 2.0 * PLANAR_Y - _refLook.y;
+
+        planarCamera.fov = camera.fov;
+        planarCamera.aspect = camera.aspect;
+        planarCamera.near = camera.near;
+        planarCamera.far = camera.far;
+        planarCamera.updateProjectionMatrix();
+        planarCamera.position.copy(_refPos);
+        planarCamera.up.set(0, 1, 0);
+        planarCamera.lookAt(_refLook);
+        planarCamera.updateMatrixWorld();
+
+        planarTexMatrix.copy(_planarBias);
+        planarTexMatrix.multiply(planarCamera.projectionMatrix);
+        planarTexMatrix.multiply(planarCamera.matrixWorldInverse);
+
+        const prevAutoShadow = renderer.shadowMap.autoUpdate;
+        const prevTreads = treadMarkGroup.visible;
+        renderer.shadowMap.autoUpdate = false;
+        planarGroup.visible = false;
+        currentGroundMesh.visible = false;
+        treadMarkGroup.visible = false;
+
+        renderer.setRenderTarget(planarRT);
+        renderer.render(scene, planarCamera);
+
+        planarGroup.visible = true;
+        currentGroundMesh.visible = true;
+        treadMarkGroup.visible = prevTreads;
+        renderer.shadowMap.autoUpdate = prevAutoShadow;
       }
 
       function renderBSLFrame() {
         if (!settings.bslShaders || !bslSupported || bslQualityStep >= 2 || !bslSceneRT || !bslBloomRT || !bslBlurRT) {
+          planarGroup.visible = false;
           renderer.render(scene, camera);
           return;
+        }
+        // Pass 0: Lightweight mirrored planar reflection for wet/water/metallic floor zones
+        if (planarMeshes.length > 0 && currentGroundMesh) {
+          planarMat.uniforms.uTime.value += 0.016;
+          renderPlanarReflection();
         }
         // Pass 1: Render scene into HDR/offscreen target
         renderer.setRenderTarget(bslSceneRT);
@@ -2848,17 +3103,23 @@
         const w = 128, h = 128;
         const c = document.createElement('canvas');
         const hC = document.createElement('canvas');
-        c.width = hC.width = w;
-        c.height = hC.height = h;
+        const rC = document.createElement('canvas');
+        c.width = hC.width = rC.width = w;
+        c.height = hC.height = rC.height = h;
         const ctx = c.getContext('2d');
         const htx = hC.getContext('2d');
+        const rtx = rC.getContext('2d');
         ctx.fillStyle = baseHex;
         ctx.fillRect(0, 0, w, h);
         htx.fillStyle = '#808080';
         htx.fillRect(0, 0, w, h);
+        rtx.fillStyle = '#9c9c9c'; // painted drum body
+        rtx.fillRect(0, 0, w, h);
         ctx.fillStyle = stripeHex;
         ctx.fillRect(0, 48, w, 24);
-        // Raised steel rolling hoops
+        rtx.fillStyle = '#7c7c7c'; // semi-gloss hazard stripe
+        rtx.fillRect(0, 48, w, 24);
+        // Raised steel rolling hoops (glossy bare metal wear)
         [32, 90].forEach((ry) => {
           ctx.fillStyle = 'rgba(0,0,0,0.4)';
           ctx.fillRect(0, ry + 3, w, 5);
@@ -2866,17 +3127,86 @@
           ctx.fillRect(0, ry, w, 3);
           htx.fillStyle = '#f0f0f0';
           htx.fillRect(0, ry, w, 6);
+          rtx.fillStyle = '#383838';
+          rtx.fillRect(0, ry, w, 4);
         });
         const rng = mulberry32(442);
         for (let i = 0; i < 180; i++) {
+          const x = rng() * w, y = rng() * h, rw = 2 + rng() * 4, rh = 2 + rng() * 5;
           ctx.fillStyle = `rgba(0,0,0,${0.06 + rng() * 0.14})`;
-          ctx.fillRect(rng() * w, rng() * h, 2 + rng() * 4, 2 + rng() * 5);
+          ctx.fillRect(x, y, rw, rh);
+          rtx.fillStyle = rng() > 0.5 ? '#c4c4c4' : '#646464';
+          rtx.fillRect(x, y, rw, rh);
         }
         const normalCanvas = heightToNormalCanvas(hC, 2.8);
         return {
           map: configureTex(c, true, 1, 1),
           normalMap: configureTex(normalCanvas, false, 1, 1),
+          roughnessMap: configureTex(rC, false, 1, 1),
         };
+      }
+
+      // Copy primary UV attribute to uv1 so Three.js r152+ aoMap renders accurately
+      function ensureAOuv(geo) {
+        if (geo && geo.attributes && geo.attributes.uv && !geo.attributes.uv1) {
+          geo.setAttribute('uv1', geo.attributes.uv);
+        }
+        return geo;
+      }
+
+      function makeProceduralAOTexture(kind, repeatX = 1, repeatY = 1) {
+        const size = 128;
+        const c = document.createElement('canvas');
+        c.width = c.height = size;
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, size, size);
+
+        if (kind === 'wall') {
+          // Rising ground-contact AO at wall base + subtle corner/top crevice shading
+          const bot = ctx.createLinearGradient(0, size * 0.58, 0, size);
+          bot.addColorStop(0, 'rgba(0,0,0,0)');
+          bot.addColorStop(1, 'rgba(0,0,0,0.52)');
+          ctx.fillStyle = bot;
+          ctx.fillRect(0, size * 0.58, size, size * 0.42);
+          const top = ctx.createLinearGradient(0, 0, 0, size * 0.14);
+          top.addColorStop(0, 'rgba(0,0,0,0.34)');
+          top.addColorStop(1, 'rgba(0,0,0,0)');
+          ctx.fillStyle = top;
+          ctx.fillRect(0, 0, size, size * 0.14);
+          ctx.strokeStyle = 'rgba(0,0,0,0.22)';
+          ctx.lineWidth = 8;
+          ctx.strokeRect(0, 0, size, size);
+        } else if (kind === 'tank') {
+          // Armored panel seam & rivet crevice darkening
+          ctx.strokeStyle = 'rgba(0,0,0,0.26)';
+          ctx.lineWidth = 6;
+          ctx.strokeRect(2, 2, size - 4, size - 4);
+          ctx.beginPath();
+          ctx.moveTo(size * 0.5, 0); ctx.lineTo(size * 0.5, size);
+          ctx.moveTo(0, size * 0.5); ctx.lineTo(size, size * 0.5);
+          ctx.stroke();
+          const vig = ctx.createRadialGradient(size / 2, size / 2, size * 0.24, size / 2, size / 2, size * 0.72);
+          vig.addColorStop(0, 'rgba(0,0,0,0)');
+          vig.addColorStop(1, 'rgba(0,0,0,0.22)');
+          ctx.fillStyle = vig;
+          ctx.fillRect(0, 0, size, size);
+        } else {
+          // Ground subtle micro-crevice & slab-joint ambient occlusion
+          const rng = mulberry32(911);
+          for (let i = 0; i < 42; i++) {
+            const gx = rng() * size, gy = rng() * size, gr = 10 + rng() * 24;
+            const g = ctx.createRadialGradient(gx, gy, 1, gx, gy, gr);
+            g.addColorStop(0, 'rgba(0,0,0,0.22)');
+            g.addColorStop(1, 'rgba(0,0,0,0)');
+            ctx.fillStyle = g;
+            ctx.beginPath(); ctx.arc(gx, gy, gr, 0, Math.PI * 2); ctx.fill();
+          }
+          ctx.strokeStyle = 'rgba(0,0,0,0.18)';
+          ctx.lineWidth = 3;
+          ctx.strokeRect(0, 0, size, size);
+        }
+        return configureTex(c, false, repeatX, repeatY);
       }
 
       function makeGroundTextures(mapDef) {
@@ -3339,6 +3669,9 @@
       const sharedDrumEnemy = makeFuelDrumTexture('#472a26', '#d94526');
       const contactShadowTex = makeContactShadowTex();
       const blockAOTex = makeBlockAOTex();
+      const sharedTankAOMap = makeProceduralAOTexture('tank', 1, 1);
+      const sharedWallAOMap = makeProceduralAOTexture('wall', 1, 1);
+      const sharedGroundAOMap = makeProceduralAOTexture('ground', 26, 26);
 
       const sharedWreckMat = new THREE.MeshStandardMaterial({
         color: '#221f1d',
@@ -3350,30 +3683,30 @@
 
       const sharedDarkSteelMat = new THREE.MeshStandardMaterial({
         color: '#2c3238',
-        roughness: 0.42,
-        metalness: 0.88,
+        roughness: 0.36,
+        metalness: 0.9,
         map: sharedMetal.map,
         normalMap: sharedMetal.normalMap,
         normalScale: new THREE.Vector2(0.75, 0.75),
         roughnessMap: sharedMetal.roughnessMap,
-        envMapIntensity: 1.35,
+        envMapIntensity: 1.45,
       });
 
       const sharedGunmetalMat = new THREE.MeshStandardMaterial({
         color: '#525b65',
-        roughness: 0.34,
-        metalness: 0.92,
+        roughness: 0.28,
+        metalness: 0.94,
         map: sharedMetal.map,
         normalMap: sharedMetal.normalMap,
         normalScale: new THREE.Vector2(0.7, 0.7),
         roughnessMap: sharedMetal.roughnessMap,
-        envMapIntensity: 1.5,
+        envMapIntensity: 1.6,
       });
 
       const sharedRubberMat = new THREE.MeshStandardMaterial({
         color: '#1f2226',
-        roughness: 0.9,
-        metalness: 0.04,
+        roughness: 0.94,
+        metalness: 0.02,
       });
 
       // ─────────────────────────────────────────────────────────────────────────
@@ -3411,27 +3744,31 @@
       // Shared reusable tank materials & geometries (zero per-tank allocations on restart/map switch)
       const sharedArmorPlayerMat = new THREE.MeshStandardMaterial({
         map: sharedPlayerCamo.map, normalMap: sharedPlayerCamo.normalMap, normalScale: new THREE.Vector2(1.05, 1.05),
-        roughnessMap: sharedPlayerCamo.roughnessMap, roughness: 0.78, metalness: 0.42, envMapIntensity: 1.25,
+        roughnessMap: sharedPlayerCamo.roughnessMap, aoMap: sharedTankAOMap, aoMapIntensity: 0.72,
+        roughness: 0.56, metalness: 0.52, envMapIntensity: 1.38,
       });
       const sharedArmorEnemyMat = new THREE.MeshStandardMaterial({
         map: sharedEnemyCamo.map, normalMap: sharedEnemyCamo.normalMap, normalScale: new THREE.Vector2(1.05, 1.05),
-        roughnessMap: sharedEnemyCamo.roughnessMap, roughness: 0.78, metalness: 0.42, envMapIntensity: 1.25,
+        roughnessMap: sharedEnemyCamo.roughnessMap, aoMap: sharedTankAOMap, aoMapIntensity: 0.72,
+        roughness: 0.56, metalness: 0.52, envMapIntensity: 1.38,
       });
       const sharedSkirtPlayerMat = new THREE.MeshStandardMaterial({
         map: sharedPlayerCamo.map, normalMap: sharedPlayerCamo.normalMap, normalScale: new THREE.Vector2(0.9, 0.9),
-        roughnessMap: sharedPlayerCamo.roughnessMap, roughness: 0.85, metalness: 0.34, color: '#d4d9c9', envMapIntensity: 1.15,
+        roughnessMap: sharedPlayerCamo.roughnessMap, aoMap: sharedTankAOMap, aoMapIntensity: 0.65,
+        roughness: 0.84, metalness: 0.3, color: '#d4d9c9', envMapIntensity: 1.12,
       });
       const sharedSkirtEnemyMat = new THREE.MeshStandardMaterial({
         map: sharedEnemyCamo.map, normalMap: sharedEnemyCamo.normalMap, normalScale: new THREE.Vector2(0.9, 0.9),
-        roughnessMap: sharedEnemyCamo.roughnessMap, roughness: 0.85, metalness: 0.34, color: '#d6c1be', envMapIntensity: 1.15,
+        roughnessMap: sharedEnemyCamo.roughnessMap, aoMap: sharedTankAOMap, aoMapIntensity: 0.65,
+        roughness: 0.84, metalness: 0.3, color: '#d6c1be', envMapIntensity: 1.12,
       });
       const sharedDrumPlayerMat = new THREE.MeshStandardMaterial({
         map: sharedDrumPlayer.map, normalMap: sharedDrumPlayer.normalMap, normalScale: new THREE.Vector2(0.85, 0.85),
-        roughness: 0.4, metalness: 0.68, envMapIntensity: 1.2,
+        roughnessMap: sharedDrumPlayer.roughnessMap, roughness: 0.62, metalness: 0.72, envMapIntensity: 1.35,
       });
       const sharedDrumEnemyMat = new THREE.MeshStandardMaterial({
         map: sharedDrumEnemy.map, normalMap: sharedDrumEnemy.normalMap, normalScale: new THREE.Vector2(0.85, 0.85),
-        roughness: 0.4, metalness: 0.68, envMapIntensity: 1.2,
+        roughnessMap: sharedDrumEnemy.roughnessMap, roughness: 0.62, metalness: 0.72, envMapIntensity: 1.35,
       });
       const sharedBeaconPlayerMat = new THREE.MeshStandardMaterial({
         color: '#22c55e', emissive: '#22c55e', emissiveIntensity: 1.5, roughness: 0.25, metalness: 0.2,
@@ -3539,22 +3876,22 @@
           wheel,
           hub,
           boltBar: new THREE.BoxGeometry(0.56, 0.08, 0.54),
-          track,
-          hull,
+          track: ensureAOuv(track),
+          hull: ensureAOuv(hull),
           engineDeck: new THREE.BoxGeometry(1.95, 0.16, 1.48),
           exhaust,
           headlightCasing: new THREE.BoxGeometry(0.26, 0.2, 0.22),
           headlightLens,
           towHook: new THREE.BoxGeometry(0.14, 0.14, 0.28),
-          driverHatch: new THREE.BoxGeometry(0.68, 0.1, 0.52),
-          fender: new THREE.BoxGeometry(0.62, 0.12, 5.2),
-          skirtPlate: new THREE.BoxGeometry(0.1, 0.52, 0.96),
+          driverHatch: ensureAOuv(new THREE.BoxGeometry(0.68, 0.1, 0.52)),
+          fender: ensureAOuv(new THREE.BoxGeometry(0.62, 0.12, 5.2)),
+          skirtPlate: ensureAOuv(new THREE.BoxGeometry(0.1, 0.52, 0.96)),
           stowBox: new THREE.BoxGeometry(0.42, 0.28, 0.95),
           drum,
           strap,
           turretRing: new THREE.CylinderGeometry(1.12, 1.18, 0.16, 14),
-          turretBody,
-          cheek: new THREE.BoxGeometry(0.18, 0.48, 1.5),
+          turretBody: ensureAOuv(turretBody),
+          cheek: ensureAOuv(new THREE.BoxGeometry(0.18, 0.48, 1.5)),
           smokeTube: new THREE.CylinderGeometry(0.06, 0.06, 0.32, 6),
           bustle: new THREE.BoxGeometry(1.72, 0.32, 0.56),
           cupola: new THREE.CylinderGeometry(0.38, 0.42, 0.24, 10),
@@ -3584,9 +3921,11 @@
           normalMap: sharedTrack.normalMap,
           normalScale: new THREE.Vector2(1.15, 1.15),
           roughnessMap: sharedTrack.roughnessMap,
-          roughness: 0.92,
-          metalness: 0.48,
-          envMapIntensity: 1.1,
+          aoMap: sharedTankAOMap,
+          aoMapIntensity: 0.58,
+          roughness: 0.88,
+          metalness: 0.36,
+          envMapIntensity: 0.92,
         });
         const trackMatR = trackMatL.clone();
         trackMatR.map = sharedTrack.map.clone();
@@ -3838,12 +4177,17 @@
           try { d.dispose(); } catch {}
         });
         mapDisposables = [];
+        while (planarGroup.children.length > 0) {
+          planarGroup.remove(planarGroup.children[0]);
+        }
+        planarMeshes.length = 0;
+        currentGroundMesh = null;
         coverAABBs = [];
         skyMesh = null;
       }
 
       function addCoverBlock(x, z, w, h, d, wallMat, accentMat) {
-        const geo = new THREE.BoxGeometry(w, h, d);
+        const geo = ensureAOuv(new THREE.BoxGeometry(w, h, d));
         const mesh = new THREE.Mesh(geo, wallMat);
         mesh.position.set(x, h / 2, z);
         mesh.castShadow = true;
@@ -3961,9 +4305,11 @@
         const m = currentMapDef;
         const rng = mulberry32(m.id * 7919 + 31);
 
-        // Update atmosphere & lights
+        // Update atmosphere, lights & HDRI sky background
         scene.fog = new THREE.FogExp2(m.fog, m.fogDens * 0.78);
-        scene.background = new THREE.Color(m.fog);
+        const initSkyEnv = getMapSkyEnv(m, Boolean(settings.bslShaders));
+        scene.background = initSkyEnv.skyTex;
+        scene.environment = initSkyEnv.envRT.texture;
         hemiLight.color.set(m.hemiSky);
         hemiLight.groundColor.set(m.hemiGnd);
         hemiLight.intensity = m.hemiInt;
@@ -3974,31 +4320,28 @@
         sunLight.position.copy(_sunOffset);
         rimLight.color.set(m.rim);
         rimLight.intensity = m.rimInt;
+        skyMesh = null;
 
-        // Sky dome
-        const skyTex = makeSkyDomeTexture(m);
-        const skyGeo = new THREE.SphereGeometry(480, 24, 16);
-        const skyMat = new THREE.MeshBasicMaterial({ map: skyTex, side: THREE.BackSide, fog: false });
-        skyMesh = new THREE.Mesh(skyGeo, skyMat);
-        mapGroup.add(skyMesh);
-        mapDisposables.push(skyTex, skyGeo, skyMat);
-
-        // Extended Ground Plane (large basin fading seamlessly into fog)
+        // Extended Ground Plane (strictly matte dielectric dirt/sand/grass/concrete + baked AO)
         const gTex = makeGroundTextures(m);
-        const groundGeo = new THREE.PlaneGeometry(680, 680);
-        baseGroundRoughness = m.ground === 'snow' ? 0.78 : m.ground === 'asphalt' ? 0.86 : 0.96;
+        const groundGeo = ensureAOuv(new THREE.PlaneGeometry(680, 680));
+        baseGroundRoughness = m.ground === 'snow' ? 0.78 : (m.ground === 'asphalt' || m.ground === 'concrete' || m.ground === 'travertine') ? 0.9 : 0.97;
         const groundMat = new THREE.MeshStandardMaterial({
           map: gTex.map,
           normalMap: gTex.normalMap,
           normalScale: new THREE.Vector2(1.05, 1.05),
           roughnessMap: gTex.roughnessMap,
+          aoMap: sharedGroundAOMap,
+          aoMapIntensity: 0.45,
           roughness: baseGroundRoughness,
-          metalness: 0.05,
+          metalness: 0.02,
+          envMapIntensity: 0.82,
         });
         currentGroundMat = groundMat;
         const ground = new THREE.Mesh(groundGeo, groundMat);
         ground.rotation.x = -Math.PI / 2;
         ground.receiveShadow = true;
+        currentGroundMesh = ground;
         mapGroup.add(ground);
         mapDisposables.push(gTex.map, gTex.normalMap, gTex.roughnessMap, groundGeo, groundMat);
 
@@ -4022,36 +4365,41 @@
         }
         mapDisposables.push(lineGeo, lineMat);
 
-        // Shared cover wall materials
+        // Shared cover wall materials (matte concrete/stone vs metallic steel/container)
         const wTex = makeWallTextures(m);
-        baseWallEnvInt = m.wall === 'ice' || m.wall === 'steel' ? 1.25 : 0.85;
+        const isSteelWall = m.wall === 'steel';
+        const isPaintedMetalWall = m.wall === 'container' || m.wall === 'rust';
+        const isIceWall = m.wall === 'ice';
+        baseWallEnvInt = isSteelWall || isIceWall ? 1.32 : isPaintedMetalWall ? 1.05 : 0.72;
         const wallMat = new THREE.MeshStandardMaterial({
           map: wTex.map,
           normalMap: wTex.normalMap,
           normalScale: new THREE.Vector2(1.15, 1.15),
           roughnessMap: wTex.roughnessMap,
-          roughness: m.wall === 'ice' ? 0.3 : m.wall === 'steel' ? 0.56 : 0.9,
-          metalness: m.wall === 'steel' ? 0.74 : m.wall === 'container' || m.wall === 'rust' ? 0.42 : 0.08,
+          aoMap: sharedWallAOMap,
+          aoMapIntensity: 0.82,
+          roughness: isIceWall ? 0.24 : isSteelWall ? 0.44 : isPaintedMetalWall ? 0.62 : 0.94,
+          metalness: isSteelWall ? 0.82 : isPaintedMetalWall ? 0.48 : isIceWall ? 0.12 : 0.02,
           envMapIntensity: baseWallEnvInt,
         });
         currentWallMat = wallMat;
         const accentMat = new THREE.MeshStandardMaterial({
           color: m.accentHex,
-          roughness: 0.58,
-          metalness: 0.36,
-          envMapIntensity: 1.0,
+          roughness: isSteelWall ? 0.42 : isPaintedMetalWall ? 0.58 : 0.9,
+          metalness: isSteelWall ? 0.76 : isPaintedMetalWall ? 0.42 : 0.04,
+          envMapIntensity: isSteelWall ? 1.2 : isPaintedMetalWall ? 0.95 : 0.65,
         });
         mapDisposables.push(wTex.map, wTex.normalMap, wTex.roughnessMap, wallMat, accentMat);
-        // Immediately apply active BSL lighting / atmosphere / sheen settings for this map
+        // Immediately apply active BSL lighting / HDRI / atmosphere settings for this map
         applyBSLMode(true);
 
-        // Natural perimeter cliffs / berms surrounding the outdoor combat zone
+        // Natural perimeter cliffs / berms surrounding the outdoor combat zone (matte stone)
         const ridgeCount = 84;
         const ridgeGeo = new THREE.DodecahedronGeometry(12.5, 1);
         const ridgeMat = new THREE.MeshStandardMaterial({
           color: shadeHex(m.wallHex, 0.86),
-          roughness: 0.94,
-          metalness: 0.04,
+          roughness: 0.96,
+          metalness: 0.02,
           flatShading: true,
         });
         const ridges = new THREE.InstancedMesh(ridgeGeo, ridgeMat, ridgeCount);
@@ -4211,6 +4559,38 @@
             placed++;
           }
         }
+
+        // Place 5 subtle wet puddle / meltwater / metallic floor planar reflection zones (active when BSL is On)
+        const refCandidates = [
+          { x: 0, z: 16, sx: 11.5, sz: 8.0 },
+          { x: -34, z: -26, sx: 10.5, sz: 7.5 },
+          { x: 38, z: -30, sx: 12.0, sz: 8.2 },
+          { x: -42, z: 42, sx: 11.0, sz: 7.6 },
+          { x: 40, z: 44, sx: 12.5, sz: 8.5 },
+          { x: 18, z: -56, sx: 10.0, sz: 7.0 },
+          { x: -64, z: 4, sx: 11.5, sz: 7.8 },
+        ];
+        for (let ri = 0; ri < refCandidates.length && planarMeshes.length < 5; ri++) {
+          const rc = refCandidates[ri];
+          const px = rc.x + (rng() - 0.5) * 10;
+          const pz = rc.z + (rng() - 0.5) * 10;
+          let blocked = false;
+          for (const b of coverAABBs) {
+            if (px + rc.sx * 0.45 > b.minX && px - rc.sx * 0.45 < b.maxX &&
+                pz + rc.sz * 0.45 > b.minZ && pz - rc.sz * 0.45 < b.maxZ) {
+              blocked = true;
+              break;
+            }
+          }
+          if (blocked) continue;
+          const pMesh = new THREE.Mesh(planarGeo, planarMat);
+          pMesh.position.set(px, PLANAR_Y, pz);
+          pMesh.rotation.y = rng() * Math.PI;
+          pMesh.scale.set(rc.sx, 1, rc.sz);
+          planarGroup.add(pMesh);
+          planarMeshes.push(pMesh);
+        }
+        planarGroup.visible = Boolean(settings.bslShaders && bslSupported && bslQualityStep < 2);
       }
 
       // ─────────────────────────────────────────────────────────────────────────
@@ -4443,12 +4823,18 @@
         }
       }
 
-      // Projectiles & Tracers (shared geometries/materials + free pool)
+      // Projectiles & Tracers + soft contact shadow decals (shared geometries/materials + free pool)
       const projectiles = [];
       const projPool = [];
       const shellGeo = new THREE.SphereGeometry(0.18, 6, 5);
       const tracerGeo = new THREE.CylinderGeometry(0.06, 0.14, 1, 5);
       tracerGeo.rotateX(Math.PI / 2);
+      const projShadowGeo = new THREE.PlaneGeometry(1.1, 1.1);
+      projShadowGeo.rotateX(-Math.PI / 2);
+      const projShadowMat = new THREE.MeshBasicMaterial({
+        map: blockAOTex, transparent: true, opacity: 0.48, depthWrite: false,
+        polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
+      });
       const shellMatPlayer = new THREE.MeshBasicMaterial({ color: '#ffd261' });
       const shellMatEnemy = new THREE.MeshBasicMaterial({ color: '#ff6f42' });
       const tracerMatPlayer = new THREE.MeshBasicMaterial({ color: '#ffd261', transparent: true, opacity: 0.72, depthWrite: false });
@@ -4464,7 +4850,8 @@
         if (!p) {
           const mesh = new THREE.Mesh(shellGeo, sMat);
           const tracer = new THREE.Mesh(tracerGeo, tMat);
-          projGroup.add(mesh, tracer);
+          const shadow = new THREE.Mesh(projShadowGeo, projShadowMat);
+          projGroup.add(mesh, tracer, shadow);
           p = {
             owner: null,
             pos: new THREE.Vector3(),
@@ -4474,6 +4861,7 @@
             maxAge: 4.2,
             mesh,
             tracer,
+            shadow,
           };
         }
         p.owner = owner;
@@ -4481,6 +4869,8 @@
         p.tracer.material = tMat;
         p.mesh.visible = true;
         p.tracer.visible = true;
+        p.shadow.visible = origin.y < 10;
+        p.shadow.position.set(origin.x, 0.036, origin.z);
         p.pos.copy(origin);
         p.prevPos.copy(origin);
         p.vel.copy(dir).multiplyScalar(speed);
@@ -4598,6 +4988,7 @@
         for (const p of projectiles) {
           p.mesh.visible = false;
           p.tracer.visible = false;
+          p.shadow.visible = false;
           projPool.push(p);
         }
         projectiles.length = 0;
@@ -5842,6 +6233,7 @@
             }
             p.mesh.visible = false;
             p.tracer.visible = false;
+            p.shadow.visible = false;
             projPool.push(p);
             projectiles.splice(i, 1);
           } else {
@@ -5852,6 +6244,14 @@
             p.tracer.position.copy(p.pos).addScaledVector(_v3, -len * 0.5);
             p.tracer.scale.set(1, 1, len);
             p.tracer.lookAt(p.pos);
+            if (p.pos.y > 0.05 && p.pos.y < 12) {
+              p.shadow.visible = true;
+              const sScale = 0.72 + p.pos.y * 0.14;
+              p.shadow.position.set(p.pos.x, 0.036, p.pos.z);
+              p.shadow.scale.set(sScale, 1, sScale);
+            } else {
+              p.shadow.visible = false;
+            }
           }
         }
       }
@@ -6057,8 +6457,10 @@
 
         updateCamera(dt);
         if (player) {
-          const sx = Math.round(player.pos.x * 0.5) * 2;
-          const sz = Math.round(player.pos.z * 0.5) * 2;
+          // Exact shadow-texel snapping keeps PCFSoftShadowMap edges rock-solid with zero flicker
+          const texelWorld = (sd * 2) / activeShadowRes;
+          const sx = Math.round(player.pos.x / texelWorld) * texelWorld;
+          const sz = Math.round(player.pos.z / texelWorld) * texelWorld;
           sunLight.target.position.set(sx, 0, sz);
           sunLight.position.set(sx + _sunOffset.x, _sunOffset.y, sz + _sunOffset.z);
         }
